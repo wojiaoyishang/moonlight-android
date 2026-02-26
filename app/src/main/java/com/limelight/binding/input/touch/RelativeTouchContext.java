@@ -22,7 +22,6 @@ public class RelativeTouchContext implements TouchContext {
     private double xFactor, yFactor;
     private int pointerCount;
     private int maxPointerCountInGesture;
-
     private final NvConnection conn;
     private final int actionIndex;
     private final int referenceWidth;
@@ -30,25 +29,6 @@ public class RelativeTouchContext implements TouchContext {
     private final View targetView;
     private final PreferenceConfiguration prefConfig;
     private final Handler handler;
-
-    private final Runnable dragTimerRunnable = new Runnable() {
-        @Override
-        public void run() {
-            // Check if someone already set move
-            if (confirmedMove) {
-                return;
-            }
-
-            // The drag should only be processed for the primary finger
-            if (actionIndex != maxPointerCountInGesture - 1) {
-                return;
-            }
-
-            // We haven't been cancelled before the timer expired so begin dragging
-            confirmedDrag = true;
-            conn.sendMouseButtonDown(getMouseButtonIndex());
-        }
-    };
 
     // Indexed by MouseButtonPacket.BUTTON_XXX - 1
     private final Runnable[] buttonUpRunnables = new Runnable[] {
@@ -84,12 +64,39 @@ public class RelativeTouchContext implements TouchContext {
             }
     };
 
+    private final Runnable longPressRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (cancelled || confirmedMove || confirmedDrag || confirmedScroll ||
+                    pointerCount != 1 ||
+                    distanceMoved >= TAP_DISTANCE_THRESHOLD ||
+                    !isWithinTapBounds(lastTouchX, lastTouchY)) {
+                return;
+            }
+
+            // 手指按下 300ms 后立即发送完整的右键点击（DOWN + UP）
+            // 这样右键菜单会在手指仍然按住时立即弹出
+            longPressConsumed = true;
+            conn.sendMouseButtonDown(MouseButtonPacket.BUTTON_RIGHT);
+            // 立即发送抬起（或延迟 30ms 让系统有时间处理菜单弹出，更稳定）
+            handler.postDelayed(() -> {
+                conn.sendMouseButtonUp(MouseButtonPacket.BUTTON_RIGHT);
+            }, 30);
+        }
+    };
+
     private static final int TAP_MOVEMENT_THRESHOLD = 20;
     private static final int TAP_DISTANCE_THRESHOLD = 25;
     private static final int TAP_TIME_THRESHOLD = 250;
-    private static final int DRAG_TIME_THRESHOLD = 650;
-
+    private static final int LONG_PRESS_TIME = 300;
+    private static final int DOUBLE_TAP_TIME = 100;
     private static final int SCROLL_SPEED_FACTOR = 5;
+
+    private long lastTapTime = 0;
+    private int lastTapX = 0;
+    private int lastTapY = 0;
+    private boolean isPotentialDoubleTap;
+    private boolean longPressConsumed;   // 新增：标记是否已触发长按右键
 
     public RelativeTouchContext(NvConnection conn, int actionIndex,
                                 int referenceWidth, int referenceHeight,
@@ -118,23 +125,6 @@ public class RelativeTouchContext implements TouchContext {
                 yDelta <= TAP_MOVEMENT_THRESHOLD;
     }
 
-    private boolean isTap(long eventTime)
-    {
-        if (confirmedDrag || confirmedMove || confirmedScroll) {
-            return false;
-        }
-
-        // If this input wasn't the last finger down, do not report
-        // a tap. This ensures we don't report duplicate taps for each
-        // finger on a multi-finger tap gesture
-        if (actionIndex + 1 != maxPointerCountInGesture) {
-            return false;
-        }
-
-        long timeDelta = eventTime - originalTouchTime;
-        return isWithinTapBounds(lastTouchX, lastTouchY) && timeDelta <= TAP_TIME_THRESHOLD;
-    }
-
     private byte getMouseButtonIndex()
     {
         if (actionIndex == 1) {
@@ -148,7 +138,6 @@ public class RelativeTouchContext implements TouchContext {
     @Override
     public boolean touchDownEvent(int eventX, int eventY, long eventTime, boolean isNewFinger)
     {
-        // Get the view dimensions to scale inputs on this touch
         xFactor = referenceWidth / (double)targetView.getWidth();
         yFactor = referenceHeight / (double)targetView.getHeight();
 
@@ -160,80 +149,84 @@ public class RelativeTouchContext implements TouchContext {
             originalTouchTime = eventTime;
             cancelled = confirmedDrag = confirmedMove = confirmedScroll = false;
             distanceMoved = 0;
+            isPotentialDoubleTap = false;
+            longPressConsumed = false;        // 重置长按标记
 
             if (actionIndex == 0) {
-                // Start the timer for engaging a drag
-                startDragTimer();
+                long timeDelta = eventTime - lastTapTime;
+                if (timeDelta < DOUBLE_TAP_TIME) {
+                    isPotentialDoubleTap = true;
+                }
+
+                // 只有不是潜在双击时才启动长按检测
+                // （保证快速双击第二下即使按住超过300ms也仍是左键双击）
+                if (!isPotentialDoubleTap) {
+                    handler.removeCallbacks(longPressRunnable);
+                    handler.postDelayed(longPressRunnable, LONG_PRESS_TIME);
+                }
             }
         }
-
         return true;
     }
 
     @Override
     public void touchUpEvent(int eventX, int eventY, long eventTime)
     {
+        handler.removeCallbacks(longPressRunnable);   // 清理定时器
+
         if (cancelled) {
             return;
         }
 
-        // Cancel the drag timer
-        cancelDragTimer();
+        // 如果已经触发了长按右键，则松手时什么都不发送
+        if (longPressConsumed) {
+            longPressConsumed = false;
+            return;
+        }
 
-        byte buttonIndex = getMouseButtonIndex();
+        long duration = eventTime - originalTouchTime;
+        boolean noMove = isWithinTapBounds(eventX, eventY) && distanceMoved < TAP_DISTANCE_THRESHOLD;
 
         if (confirmedDrag) {
-            // Raise the button after a drag
-            conn.sendMouseButtonUp(buttonIndex);
-        }
-        else if (isTap(eventTime))
-        {
-            // Lower the mouse button
-            conn.sendMouseButtonDown(buttonIndex);
+            conn.sendMouseButtonUp(MouseButtonPacket.BUTTON_LEFT);
+        } else if (noMove && actionIndex + 1 == maxPointerCountInGesture) {
+            byte clickButton;
+            if (isPotentialDoubleTap) {
+                clickButton = MouseButtonPacket.BUTTON_LEFT;
+            } else {
+                clickButton = getMouseButtonIndex();   // 短按正常点击（主指左键、副指右键）
+            }
 
-            // Release the mouse button in 100ms to allow for apps that use polling
-            // to detect mouse button presses.
-            Runnable buttonUpRunnable = buttonUpRunnables[buttonIndex - 1];
+            conn.sendMouseButtonDown(clickButton);
+            Runnable buttonUpRunnable = buttonUpRunnables[clickButton - 1];
             handler.removeCallbacks(buttonUpRunnable);
             handler.postDelayed(buttonUpRunnable, 100);
+
+            if (clickButton == MouseButtonPacket.BUTTON_LEFT && duration <= LONG_PRESS_TIME) {
+                lastTapTime = eventTime;
+                lastTapX = eventX;
+                lastTapY = eventY;
+            }
         }
-    }
-
-    private void startDragTimer() {
-        cancelDragTimer();
-        handler.postDelayed(dragTimerRunnable, DRAG_TIME_THRESHOLD);
-    }
-
-    private void cancelDragTimer() {
-        handler.removeCallbacks(dragTimerRunnable);
     }
 
     private void checkForConfirmedMove(int eventX, int eventY) {
-        // If we've already confirmed something, get out now
         if (confirmedMove || confirmedDrag) {
             return;
         }
-
-        // If it leaves the tap bounds before the drag time expires, it's a move.
         if (!isWithinTapBounds(eventX, eventY)) {
             confirmedMove = true;
-            cancelDragTimer();
+            handler.removeCallbacks(longPressRunnable);
             return;
         }
-
-        // Check if we've exceeded the maximum distance moved
         distanceMoved += Math.sqrt(Math.pow(eventX - lastTouchX, 2) + Math.pow(eventY - lastTouchY, 2));
         if (distanceMoved >= TAP_DISTANCE_THRESHOLD) {
             confirmedMove = true;
-            cancelDragTimer();
-            return;
+            handler.removeCallbacks(longPressRunnable);
         }
     }
 
     private void checkForConfirmedScroll() {
-        // Enter scrolling mode if we've already left the tap zone
-        // and we have 2 fingers on screen. Leave scroll mode if
-        // we no longer have 2 fingers on screen
         confirmedScroll = (actionIndex == 0 && pointerCount == 2 && confirmedMove);
     }
 
@@ -249,22 +242,20 @@ public class RelativeTouchContext implements TouchContext {
             checkForConfirmedMove(eventX, eventY);
             checkForConfirmedScroll();
 
-            // We only send moves and drags for the primary touch point
             if (actionIndex == 0) {
+                if (isPotentialDoubleTap && confirmedMove && !confirmedDrag) {
+                    conn.sendMouseButtonDown(MouseButtonPacket.BUTTON_LEFT);
+                    confirmedDrag = true;
+                }
+
                 int deltaX = eventX - lastTouchX;
                 int deltaY = eventY - lastTouchY;
 
-                // Scale the deltas based on the factors passed to our constructor
                 deltaX = (int) Math.round((double) Math.abs(deltaX) * xFactor);
                 deltaY = (int) Math.round((double) Math.abs(deltaY) * yFactor);
 
-                // Fix up the signs
-                if (eventX < lastTouchX) {
-                    deltaX = -deltaX;
-                }
-                if (eventY < lastTouchY) {
-                    deltaY = -deltaY;
-                }
+                if (eventX < lastTouchX) deltaX = -deltaX;
+                if (eventY < lastTouchY) deltaY = -deltaY;
 
                 if (pointerCount == 2) {
                     if (confirmedScroll) {
@@ -279,39 +270,33 @@ public class RelativeTouchContext implements TouchContext {
                                 (short) targetView.getHeight());
                     }
                     else {
-                        conn.sendMouseMove((short) (deltaX*prefConfig.mouseTouchPadSensitityX*0.01f), (short) (deltaY*prefConfig.mouseTouchPadSensitityY*0.01f));
+                        conn.sendMouseMove((short) (deltaX*prefConfig.mouseTouchPadSensitityX*0.01f),
+                                (short) (deltaY*prefConfig.mouseTouchPadSensitityY*0.01f));
                     }
                 }
 
-                // If the scaling factor ended up rounding deltas to zero, wait until they are
-                // non-zero to update lastTouch that way devices that report small touch events often
-                // will work correctly
-                if (deltaX != 0) {
-                    lastTouchX = eventX;
-                }
-                if (deltaY != 0) {
-                    lastTouchY = eventY;
-                }
+                if (deltaX != 0) lastTouchX = eventX;
+                if (deltaY != 0) lastTouchY = eventY;
             }
             else {
                 lastTouchX = eventX;
                 lastTouchY = eventY;
             }
         }
-
         return true;
     }
 
     @Override
     public void cancelTouch() {
         cancelled = true;
-
-        // Cancel the drag timer
-        cancelDragTimer();
-
-        // If it was a confirmed drag, we'll need to raise the button now
+        handler.removeCallbacks(longPressRunnable);
         if (confirmedDrag) {
-            conn.sendMouseButtonUp(getMouseButtonIndex());
+            conn.sendMouseButtonUp(MouseButtonPacket.BUTTON_LEFT);
+        }
+        if (longPressConsumed) {
+            // 长按已触发，取消时补发抬起（防止按钮卡住）
+            conn.sendMouseButtonUp(MouseButtonPacket.BUTTON_RIGHT);
+            longPressConsumed = false;
         }
     }
 
@@ -323,9 +308,12 @@ public class RelativeTouchContext implements TouchContext {
     @Override
     public void setPointerCount(int pointerCount) {
         this.pointerCount = pointerCount;
-
         if (pointerCount > maxPointerCountInGesture) {
             maxPointerCountInGesture = pointerCount;
+        }
+        // 多指出现时取消长按
+        if (pointerCount > 1 && actionIndex == 0) {
+            handler.removeCallbacks(longPressRunnable);
         }
     }
 }
